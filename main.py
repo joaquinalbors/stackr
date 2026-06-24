@@ -57,6 +57,7 @@ PLAID_SECRET            = os.getenv("PLAID_SECRET", "")
 PLAID_ENV               = os.getenv("PLAID_ENV", "sandbox")   # sandbox | development | production
 PLAID_WEBHOOK_SECRET    = os.getenv("PLAID_WEBHOOK_SECRET", "")
 ATOMIC_API_KEY          = os.getenv("ATOMIC_API_KEY", "")
+ATOMIC_BASE             = os.getenv("ATOMIC_BASE", "https://api.atomicvest.com")
 TIGHT_API_KEY           = os.getenv("TIGHT_API_KEY", "")
 JWT_SECRET              = os.getenv("JWT_SECRET", "apexa-beta-secret-change-me")
 
@@ -373,6 +374,64 @@ def dashboard(user: dict = Depends(get_current_user)):
     }
 
 # ---------------------------------------------------------------------------
+# Atomic helpers
+# ---------------------------------------------------------------------------
+
+def _atomic_post(path: str, body: dict) -> dict:
+    """Authenticated POST to the Atomic REST API."""
+    if not ATOMIC_API_KEY:
+        raise HTTPException(
+            status_code=503,
+            detail="Atomic not configured — add ATOMIC_API_KEY to Railway env vars"
+        )
+    with httpx.Client() as client:
+        resp = client.post(
+            f"{ATOMIC_BASE}{path}",
+            json=body,
+            headers={
+                "Authorization": f"Bearer {ATOMIC_API_KEY}",
+                "Content-Type":  "application/json",
+            },
+            timeout=15,
+        )
+    if resp.status_code >= 400:
+        raise HTTPException(status_code=resp.status_code, detail=resp.text)
+    return resp.json()
+
+
+def atomic_split(
+    atomic_account_id: Optional[str],
+    tax_vault_amt: float,
+    invest_amt: float,
+    spendable_amt: float,
+) -> dict:
+    """
+    Route an auto-split into the creator's Atomic sub-accounts:
+      Tax Vault % → HYSA, Invest % → Portfolio, remainder → Spendable.
+
+    Until Atomic onboarding is complete (no ATOMIC_API_KEY, or the creator
+    has no atomic_account_id yet) this is a no-op so local balance tracking
+    still works during the beta. Returns a status dict either way.
+    """
+    if not ATOMIC_API_KEY or not atomic_account_id:
+        return {
+            "status": "pending",
+            "routed": False,
+            "reason": "Atomic onboarding incomplete",
+        }
+
+    result = _atomic_post("/v1/accounts/split", {
+        "account_id": atomic_account_id,
+        "allocations": [
+            {"sub_account": "tax_vault", "amount": tax_vault_amt},
+            {"sub_account": "investing", "amount": invest_amt},
+            {"sub_account": "spendable", "amount": spendable_amt},
+        ],
+    })
+    return {"status": "ok", "routed": True, "atomic": result}
+
+
+# ---------------------------------------------------------------------------
 # Income & Auto-Split (Atomic routing logic)
 # ---------------------------------------------------------------------------
 
@@ -407,8 +466,11 @@ def add_income(entry: IncomeEntry, user: dict = Depends(get_current_user)):
     }
     user["income_history"].append(record)
 
-    # TODO: POST to Atomic API to route funds into sub-accounts
-    # atomic_split(user["atomic_account_id"], tax_vault_amt, invest_amt, spendable_amt)
+    # Route funds into the creator's Atomic sub-accounts (no-op until onboarded)
+    atomic_result = atomic_split(
+        user.get("atomic_account_id"), tax_vault_amt, invest_amt, spendable_amt
+    )
+    record["atomic"] = atomic_result
 
     return {
         "message": f"${entry.amount} received — auto-split fired",
@@ -625,8 +687,11 @@ def plaid_transfer_deposit(data: PlaidTransferDepositRequest, user: dict = Depen
     }
     user["transfer_history"].append(record)
 
-    # TODO: POST split to Atomic API once onboarded
-    # atomic_split(user["atomic_account_id"], tax_vault_amt, invest_amt, spendable_amt)
+    # Route the split into the creator's Atomic sub-accounts (no-op until onboarded)
+    atomic_result = atomic_split(
+        user.get("atomic_account_id"), tax_vault_amt, invest_amt, spendable_amt
+    )
+    record["atomic"] = atomic_result
 
     return {
         "message":       f"${data.amount} deposit initiated",
